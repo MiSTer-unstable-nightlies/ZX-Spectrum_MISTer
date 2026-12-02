@@ -123,6 +123,11 @@ wire        pzx_stop;
 wire        pzx_stop48k;
 wire        pzx_new_block;
 
+// TAP pulse length less the time since the last edge (at least one tick)
+function [12:0] tap_due(input [12:0] len, input [12:0] lag);
+	tap_due = ({1'b0, len} > {1'b0, lag} + 14'd1) ? len - lag - 1'd1 : 13'd1;
+endfunction
+
 wire        plr_audio     = tape_mode[0] ? pzx_audio     : tzx_audio;
 wire        plr_req       = tape_mode[0] ? pzx_req       : tzx_req;
 wire        plr_stop      = tape_mode[0] ? pzx_stop      : tzx_stop;
@@ -137,12 +142,15 @@ always @(posedge clk_sys) begin
 	reg  [5:0] hdrsz;
 	reg [15:0] pilot;
 	reg [12:0] tick;
+	reg [12:0] tlag;
 	reg  [7:0] state;
 	reg [31:0] bitcnt;
 	reg [31:0] timeout;
 	reg [15:0] freq;
 	reg  [2:0] reload32;
 	reg [31:0] clk_play_cnt;
+	reg [31:0] ncnt;
+	reg        nvalid;
 	reg        blk_type;
 	reg        skip;
 	reg        turboskip;
@@ -169,7 +177,7 @@ always @(posedge clk_sys) begin
 		end
 	end
 
-	active <= !play_pause && read_cnt;
+	active <= !play_pause && read_cnt && !(tape_mode == 2'b00 && state == 4 && !blocksz && blk_type);
 	available <= |read_cnt;
 
 	old_ready <= tape_ready;
@@ -259,6 +267,7 @@ always @(posedge clk_sys) begin
 		state    <= 0;
 		reload32 <= 0;
 		bitcnt   <= 1;
+		nvalid   <= 0;
 		blk_type <= 0;
 		skip     <= 0;
 		turboskip <= 0;
@@ -294,10 +303,16 @@ always @(posedge clk_sys) begin
 			if(!play_pause & (read_cnt || state)) begin
 				if(tick) begin
 					tick <= tick - 1'b1;
-					if(tick == 1) audio_out <= ~audio_out;
+					if(tick == 1) begin
+						audio_out <= ~audio_out;
+						tlag <= 0;
+					end
 				end else begin
+					// time since the last edge, taken out of the next pulse
+					if(~&tlag) tlag <= tlag + 1'd1;
 					case(state)
 						0: begin  //new block
+								tlag  <= 0;
 								hdrsz <= 2;
 								read_done <= 0;
 								pilot <= turbo ? 16'd20 : 16'd3220;
@@ -312,7 +327,7 @@ always @(posedge clk_sys) begin
 									end
 								end else begin
 									if(pilot) begin
-										tick <= 2168;
+										tick <= tap_due(2168, tlag);
 										pilot <= pilot - 1'b1;
 									end else begin
 										blk_type <= din_r[7];
@@ -327,15 +342,15 @@ always @(posedge clk_sys) begin
 							end
 						2: begin
 								if(pilot) begin
-									tick  <= 2168;
+									tick  <= tap_due(2168, tlag);
 									pilot <= pilot - 1'b1;
 								end else begin
-									tick  <= 667;
+									tick  <= tap_due(667, tlag);
 									state <= state + 1'b1;
 								end
 							end
 						3: begin
-								tick <= 735;
+								tick <= tap_due(735, tlag);
 								state <= state + 1'b1;
 							end
 						4: begin  //data
@@ -373,8 +388,7 @@ always @(posedge clk_sys) begin
 							end
 						5: begin
 								if(bitcnt) begin
-									if(data[7]) tick <= 1710;
-										else tick <= 855;
+									tick  <= tap_due(data[7] ? 13'd1710 : 13'd855, tlag);
 									state <= state + 1'b1;
 								end else begin
 									blocksz <= blocksz - 1'b1;
@@ -382,8 +396,7 @@ always @(posedge clk_sys) begin
 								end
 							end
 						6: begin
-								if(data[7]) tick <= 1710;
-									else tick <= 855;
+								tick   <= tap_due(data[7] ? 13'd1710 : 13'd855, tlag);
 								data   <= {data[6:0], 1'b0};
 								bitcnt <= bitcnt - 1'b1;
 								state  <= state - 1'b1;
@@ -450,30 +463,42 @@ always @(posedge clk_sys) begin
 				hdrsz <= hdrsz - 1'd1;
 			end
 
-			if(!hdrsz && read_cnt && !play_pause) begin
-				if((bitcnt <= 1) || (reload32 != 0)) begin
+			// fetch the next pulse while the current one plays
+			if(!hdrsz && read_cnt && !nvalid && read_done) begin
+				if(reload32 != 0) begin
+					ncnt     <= {din_r, ncnt[31:8]};
+					reload32 <= reload32 - 1'd1;
+					if(reload32 == 1) nvalid <= 1;
+				end
+				else if(din_r != 0) begin
+					ncnt   <= {24'd0, din_r};
+					nvalid <= 1;
+				end
+				else reload32 <= 4;
 
-					if(read_done) begin
-						if(reload32 != 0) begin
-							bitcnt   <= {din_r, bitcnt[31:8]};
-							reload32 <= reload32 - 1'd1;
-						end else begin
-							if(din_r != 0) bitcnt <= {24'd0, din_r};
-								else reload32 <= 4;
+				read_done <= 0;
+				read_cnt  <= read_cnt - 1'd1;
+				addr <= addr + 1'b1;
+			end
 
+			// the edge of the next pulse comes exactly when the current one ends
+			if(!hdrsz && !play_pause) begin
+				if(bitcnt) begin
+					clk_play_cnt <= clk_play_cnt + freq;
+					if(clk_play_cnt + freq >= CLOCK) begin
+						clk_play_cnt <= clk_play_cnt + freq - CLOCK;
+						bitcnt <= bitcnt - 1'd1;
+						if(bitcnt == 1 && nvalid) begin
+							bitcnt    <= ncnt;
+							nvalid    <= 0;
 							audio_out <= ~audio_out;
 						end
-
-						read_done <= 0;
-						read_cnt  <= read_cnt - 1'd1;
-						addr <= addr + 1'b1;
 					end
-				end else begin
-					clk_play_cnt <= clk_play_cnt + freq;
-					if(clk_play_cnt > CLOCK) begin	
-						clk_play_cnt <= clk_play_cnt - CLOCK;
-						bitcnt <= bitcnt - 1'd1;
-					end
+				end
+				else if(nvalid) begin
+					bitcnt    <= ncnt;
+					nvalid    <= 0;
+					audio_out <= ~audio_out;
 				end
 			end
 		end
