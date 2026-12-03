@@ -89,7 +89,7 @@ wire ula_tim = mZX & ~p3_tim & ~scorp_tim;
 
 assign vram_addr = vaddr;
 assign nINT      = ~INT;
-assign port_ff   = tmx_using_ff ? {2'b00, tmx_cfg} : ula_tim ? ff_bus[31:24] : (mZX & ~p3_tim) ? ff_data : 8'hFF;
+assign port_ff   = tmx_using_ff ? {2'b00, tmx_cfg} : (mZX & ~p3_tim) ? ff_data : 8'hFF;
 
 assign nPortWR   = addr[0] | nIORQ | ioreqtw3 | nWR;
 
@@ -248,8 +248,6 @@ always @(posedge clk_sys) begin
 		end
 
 		if (hc_next[3:0] == 1) ff_data <= 255;
-
-		ff_bus <= {ff_bus[23:0], ff_data};
 	end
 end
 
@@ -260,7 +258,6 @@ assign hipalette = '{8'b01111000, 8'b01110001, 8'b01101010, 8'b01100011,
 reg        INT    = 0;
 reg  [6:0] INTCnt = 1;
 reg  [7:0] ff_data;
-reg [31:0] ff_bus;
 
 reg  [7:0] SRegister;
 reg [15:0] hiSRegister;
@@ -317,12 +314,10 @@ wire memContend   = ioreq_n & mreqt23 & contendAddr;
 wire ioContend    = ~ioreq_n;
 
 reg  mreq_hi;
-reg  p3hold;
 wire vscr_next    = ~((vc_next[7] & vc_next[6]) | vc_next[8]);
 wire p3wait       = (hc_next[3:1] != 3'd4);
-wire p3win        = vscr_next & (hc_next >= 9'd6) & (hc_next < 9'd262);
-wire p3cont       = vscr_next & (hc_next >= 9'd6) & (hc_next < 9'd264);
-wire p3stall      = p3_tim & CPUClk & ~mreqt23 & mreq_hi & nRFSH & contendAddr & p3wait & (p3win | (p3hold & p3cont));
+wire p3win        = vscr_next & (hc_next >= 9'd6) & (hc_next < 9'd264);
+wire p3stall      = p3_tim & CPUClk & ~mreqt23 & mreq_hi & nRFSH & contendAddr & p3wait & p3win;
 
 wire next_clk     = hc_next[0] | (mZX & ~p3_tim & ulaContend & (memContend | ioContend)) | p3stall;
 
@@ -334,7 +329,6 @@ assign ce_cpu_sn = ce_7mn & ( CPUClk & ~next_clk_r);
 always @(posedge clk_sys) begin
 	if(ce_7mn) begin
 		CPUClk <= next_clk;
-		p3hold <= p3stall;
 		if(CPUClk & ~next_clk) mreq_hi <= mreqt23;
 	end
 	if(ce_7mp) next_clk_r <= next_clk;
